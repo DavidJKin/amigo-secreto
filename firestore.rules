@@ -1,0 +1,345 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: sorteos
+// Document ID: {drawId} (4-64 alphanumeric/hyphen/underscore chars, generated as 8 chars)
+// Fields:
+//   - adminUid: string (required, 1..128 chars, immutable) - Firebase Auth UID of draw creator
+//   - adminKey: string (required, exact 12 chars, immutable) - Shared organizer secret key (?admin=KEY)
+//   - createdAt: string (required, 20..40 chars, ISO 8601 format, immutable) - Creation timestamp
+//   - event: map (required, immutable) - Event metadata with exact keys:
+//       - title: string (required, 1..200 chars)
+//       - date: string (required, 0..40 chars)
+//       - time: string (required, 0..40 chars)
+//       - location: string (required, 0..300 chars)
+//       - budget: string (required, 0..150 chars)
+//       - notes: string (required, 0..2000 chars)
+//   - participantCount: int (required, 3..200, immutable) - Total number of participant slots
+//   - slots: map (required, size == participantCount, keys "0"..string(participantCount - 1)) - Public slot state:
+//       - index: int (required, 0..199, matches int(key), immutable per slot)
+//       - name: string (required, 1..120 chars, immutable per slot)
+//       - opened: bool (required)
+//       - openedAt: string | null (required, null when unopened; 20..40 chars ISO 8601 when opened)
+//       - claimedByUid: string | null (required, null when unopened; 1..128 chars matching claimer UID when opened)
+//   - lastModifiedKey: string | null (required, null on create; slot key "0"..string(participantCount - 1) on update)
+//
+// Subcollection: sorteos/{drawId}/sobres
+// Document ID: {index} (stringified integer "0".."199" matching slot key in parent draw)
+// Fields (all required and strictly immutable after creation):
+//   - giverName: string (required, 1..120 chars, immutable) - Name of participant opening this envelope
+//   - receiverName: string (required, 1..120 chars, immutable) - Assigned Secret Santa recipient name
+//   - receiverWish: string (required, 0..500 chars, immutable) - Optional gift hint/wish for recipient
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated (including Firebase Anonymous Auth)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user matches the given userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify adminUid matches the authenticated creator on create
+    function uidUnchanged() {
+      return ('adminUid' in request.resource.data) &&
+             isOwner(request.resource.data.adminUid);
+    }
+
+    // Ensure adminUid is not modified on update
+    function uidNotModified() {
+      return ('adminUid' in request.resource.data) &&
+             ('adminUid' in resource.data) &&
+             request.resource.data.adminUid == resource.data.adminUid;
+    }
+
+    // Validate required top-level fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed top-level fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate specified top-level fields have not been modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate ISO 8601 date string format (YYYY-MM-DDTHH:MM:SS...)
+    // Note: Validates string format and length bounds.
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 20 &&
+             dateStr.size() <= 40 &&
+             dateStr.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}.*Z?$");
+    }
+
+    // Validate drawId document ID format on creation
+    function isValidDrawId(drawId) {
+      return drawId is string &&
+             drawId.size() >= 4 &&
+             drawId.size() <= 64 &&
+             drawId.matches("^[a-zA-Z0-9_-]{4,64}$");
+    }
+
+    // Validate slot key / envelope subcollection document ID ("0" .. "199")
+    function isValidIndexId(index) {
+      return index is string &&
+             index.matches("^(0|[1-9][0-9]{0,2})$") &&
+             int(index) >= 0 &&
+             int(index) < 200;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used across both create and update)
+    // ===============================================================
+
+    // Validate the event metadata map inside sorteos/{drawId}
+    function isValidEvent(ev) {
+      let allowedKeys = ['title', 'date', 'time', 'location', 'budget', 'notes'];
+      return ev is map &&
+             ev.keys().hasOnly(allowedKeys) &&
+             ev.keys().hasAll(allowedKeys) &&
+             ev.title is string && ev.title.size() >= 1 && ev.title.size() <= 200 &&
+             ev.date is string && ev.date.size() <= 40 &&
+             ev.time is string && ev.time.size() <= 40 &&
+             ev.location is string && ev.location.size() <= 300 &&
+             ev.budget is string && ev.budget.size() <= 150 &&
+             ev.notes is string && ev.notes.size() <= 2000;
+    }
+
+    // Validate a single participant slot map entry
+    function isValidParticipant(p) {
+      let allowedKeys = ['index', 'name', 'opened', 'openedAt', 'claimedByUid'];
+      return p is map &&
+             p.keys().hasOnly(allowedKeys) &&
+             p.keys().hasAll(allowedKeys) &&
+             p.index is int && p.index >= 0 && p.index < 200 &&
+             p.name is string && p.name.size() >= 1 && p.name.size() <= 120 &&
+             p.opened is bool &&
+             (
+               (p.opened == false && p.openedAt == null && p.claimedByUid == null) ||
+               (p.opened == true &&
+                isValidDateString(p.openedAt) &&
+                p.claimedByUid is string &&
+                p.claimedByUid.size() >= 1 &&
+                p.claimedByUid.size() <= 128)
+             );
+    }
+
+    // Validate participant slot entry at a specific map key and integer index
+    function isValidSlotAt(slots, key, idx) {
+      return (key in slots) &&
+             isValidParticipant(slots[key]) &&
+             slots[key].index == idx;
+    }
+
+    // Check that a participant slot is in its initial unopened state
+    function isUnopenedParticipant(p) {
+      return p.opened == false &&
+             p.openedAt == null &&
+             p.claimedByUid == null;
+    }
+
+    // Full schema validator for sorteos/{drawId} (MUST be called on both create and update)
+    function isValidDraw(data) {
+      let fields = ['adminUid', 'adminKey', 'createdAt', 'event', 'participantCount', 'slots', 'lastModifiedKey'];
+      return hasOnlyAllowedFields(fields) &&
+             hasRequiredFields(fields) &&
+             data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+             data.adminKey is string && data.adminKey.size() == 12 &&
+             isValidDateString(data.createdAt) &&
+             isValidEvent(data.event) &&
+             data.participantCount is int &&
+             data.participantCount >= 3 &&
+             data.participantCount <= 200 &&
+             data.slots is map &&
+             data.slots.size() == data.participantCount &&
+             (data.lastModifiedKey == null ||
+              (isValidIndexId(data.lastModifiedKey) &&
+               int(data.lastModifiedKey) < data.participantCount &&
+               (data.lastModifiedKey in data.slots))) &&
+             isValidSlotAt(data.slots, "0", 0) &&
+             isValidSlotAt(data.slots, "1", 1) &&
+             isValidSlotAt(data.slots, "2", 2) &&
+             isValidSlotAt(data.slots, string(data.participantCount - 1), data.participantCount - 1);
+    }
+
+    // Ensure boundary slots start unopened on draw creation
+    function hasInitialUnopenedBoundaries(slots, count) {
+      return isUnopenedParticipant(slots["0"]) &&
+             isUnopenedParticipant(slots["1"]) &&
+             isUnopenedParticipant(slots["2"]) &&
+             isUnopenedParticipant(slots[string(count - 1)]);
+    }
+
+    // Validate single-slot state transition at key using primitive comparisons only
+    function isValidSlotTransition(oldP, newP, key) {
+      let idx = int(key);
+      return isValidParticipant(newP) &&
+             oldP is map &&
+             ('index' in oldP) && ('name' in oldP) && ('opened' in oldP) && ('openedAt' in oldP) && ('claimedByUid' in oldP) &&
+             newP.index == idx &&
+             oldP.index == idx &&
+             newP.name == oldP.name &&
+             (
+               // Transition 1: Authenticated user claims an unopened slot for their own UID
+               (oldP.opened == false &&
+                oldP.claimedByUid == null &&
+                newP.opened == true &&
+                newP.claimedByUid == request.auth.uid) ||
+               // Transition 2: Same-owner idempotent update on an opened slot
+               (oldP.opened == true &&
+                oldP.claimedByUid == request.auth.uid &&
+                newP.opened == true &&
+                newP.claimedByUid == request.auth.uid) ||
+               // Transition 3: Unlocking a slot back to clean unopened state
+               (newP.opened == false &&
+                newP.openedAt == null &&
+                newP.claimedByUid == null)
+             );
+    }
+
+    // Verify native Map.diff() on slots touches only [key] and transitions that slot validly
+    function isValidSlotMapDiff(oldSlots, newSlots, key) {
+      return (key in oldSlots) &&
+             (key in newSlots) &&
+             newSlots.size() == oldSlots.size() &&
+             newSlots.diff(oldSlots).affectedKeys().hasOnly([key]) &&
+             isValidSlotTransition(oldSlots[key], newSlots[key], key);
+    }
+
+    // Validate update operation on sorteos/{drawId}
+    function isValidDrawUpdate() {
+      return uidNotModified() &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['slots', 'lastModifiedKey']) &&
+             areImmutableFieldsUnchanged(['adminUid', 'adminKey', 'createdAt', 'event', 'participantCount']) &&
+             request.resource.data.participantCount == resource.data.participantCount &&
+             resource.data.slots is map &&
+             request.resource.data.slots is map &&
+             isValidIndexId(request.resource.data.lastModifiedKey) &&
+             int(request.resource.data.lastModifiedKey) < resource.data.participantCount &&
+             isValidSlotMapDiff(
+               resource.data.slots,
+               request.resource.data.slots,
+               request.resource.data.lastModifiedKey
+             );
+    }
+
+    // Full schema validator for sorteos/{drawId}/sobres/{index}
+    function isValidSecret(data) {
+      let fields = ['giverName', 'receiverName', 'receiverWish'];
+      return hasOnlyAllowedFields(fields) &&
+             hasRequiredFields(fields) &&
+             data.giverName is string && data.giverName.size() >= 1 && data.giverName.size() <= 120 &&
+             data.receiverName is string && data.receiverName.size() >= 1 && data.receiverName.size() <= 120 &&
+             data.receiverWish is string && data.receiverWish.size() <= 500;
+    }
+
+    // Validate parent draw consistency during creation of sobres/{index}
+    function isValidParentDrawForSecret(parentData, indexKey, secretData) {
+      return parentData.adminUid == request.auth.uid &&
+             parentData.participantCount is int &&
+             int(indexKey) < parentData.participantCount &&
+             parentData.slots is map &&
+             isValidSlotAt(parentData.slots, indexKey, int(indexKey)) &&
+             isUnopenedParticipant(parentData.slots[indexKey]) &&
+             parentData.slots[indexKey].name == secretData.giverName;
+    }
+
+    // Ensure sobres/{index} is only created by the parent draw's creator for a valid unopened participant slot
+    function canCreateSecret(drawId, indexKey, secretData) {
+      return exists(/databases/$(database)/documents/sorteos/$(drawId)) &&
+             isValidParentDrawForSecret(
+               get(/databases/$(database)/documents/sorteos/$(drawId)).data,
+               indexKey,
+               secretData
+             );
+    }
+
+    // Check if the authenticated user currently holds the claim on participant slot indexKey
+    function isParticipantClaimedByAuth(drawData, indexKey) {
+      return drawData.slots is map &&
+             (indexKey in drawData.slots) &&
+             drawData.slots[indexKey] is map &&
+             drawData.slots[indexKey].opened == true &&
+             drawData.slots[indexKey].claimedByUid == request.auth.uid;
+    }
+
+    function isClaimedParticipantOwner(drawId, indexKey) {
+      return isAuthenticated() &&
+             isValidIndexId(indexKey) &&
+             exists(/databases/$(database)/documents/sorteos/$(drawId)) &&
+             isParticipantClaimedByAuth(
+               get(/databases/$(database)/documents/sorteos/$(drawId)).data,
+               indexKey
+             );
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /sorteos/{drawId} {
+      // Single-document read allowed for signed-in users with the drawId link; collection listing denied
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Draw creation requires authenticated creator matching adminUid and valid initial unopened state
+      allow create: if isAuthenticated() &&
+                       isValidDrawId(drawId) &&
+                       uidUnchanged() &&
+                       isValidDraw(request.resource.data) &&
+                       request.resource.data.lastModifiedKey == null &&
+                       hasInitialUnopenedBoundaries(
+                         request.resource.data.slots,
+                         request.resource.data.participantCount
+                       );
+
+      // Updates may only transition a single slot in slots while keeping all metadata immutable
+      allow update: if isAuthenticated() &&
+                       isValidDraw(request.resource.data) &&
+                       isValidDrawUpdate();
+
+      // Draws cannot be deleted from clients
+      allow delete: if false;
+
+      match /sobres/{index} {
+        // Only the authenticated user who claimed slots[index] can read their own secret envelope
+        allow get: if isClaimedParticipantOwner(drawId, index);
+        allow list: if false;
+
+        // Created by the parent draw creator immediately after sorteos/{drawId} is created
+        allow create: if isAuthenticated() &&
+                         isValidIndexId(index) &&
+                         isValidSecret(request.resource.data) &&
+                         canCreateSecret(drawId, index, request.resource.data);
+
+        // Secret assignments are strictly immutable once created
+        allow update, delete: if false;
+      }
+    }
+
+    // Explicit default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
